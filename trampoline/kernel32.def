@@ -1,6 +1,7 @@
 LIBRARY KERNEL32.dll
 EXPORTS
     CloseHandle
+    CreateEventA
     CreateFileA
     FindClose
     FindFirstFileA
@@ -8,7 +9,11 @@ EXPORTS
     GetEnvironmentVariableA
     GetModuleHandleA
     GetProcAddress
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
     IsBadReadPtr
     LoadLibraryA
     ReadFile
     VirtualQuery
+    WaitForSingleObject

@@ -74,6 +74,11 @@ __declspec(dllimport) HANDLE __stdcall CreateFileA(const char *lpFileName, DWORD
 __declspec(dllimport) BOOL   __stdcall ReadFile(HANDLE hFile, void *lpBuffer, DWORD nNumberOfBytesToRead,
                                                 DWORD *lpNumberOfBytesRead, void *lpOverlapped);
 __declspec(dllimport) BOOL   __stdcall CloseHandle(HANDLE hObject);
+__declspec(dllimport) HANDLE __stdcall CreateEventA(void *lpEventAttributes, BOOL bManualReset, BOOL bInitialState, const char *lpName);
+__declspec(dllimport) DWORD  __stdcall WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+__declspec(dllimport) HANDLE __stdcall GetProcessHeap(void);
+__declspec(dllimport) void * __stdcall HeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes);
+__declspec(dllimport) BOOL   __stdcall HeapFree(HANDLE hHeap, DWORD dwFlags, void *lpMem);
 __declspec(dllimport) HMODULE __stdcall GetModuleHandleA(const char *lpModuleName);
 __declspec(dllimport) HMODULE __stdcall LoadLibraryA(const char *lpLibFileName);
 __declspec(dllimport) void * __stdcall GetProcAddress(HMODULE hModule, const char *lpProcName);
@@ -576,10 +581,218 @@ WRAP_11(hipModuleLaunchKernel)
 WRAP_2(hipImportExternalMemory)
 WRAP_3(hipExternalMemoryGetMappedBuffer)
 WRAP_1(hipDestroyExternalMemory)
-WRAP_2(hipImportExternalSemaphore)
-WRAP_4(hipSignalExternalSemaphoresAsync)
-WRAP_4(hipWaitExternalSemaphoresAsync)
-WRAP_1(hipDestroyExternalSemaphore)
+/* ---- D3D12 Shared Fence Interop for External Semaphores ----------------- */
+
+#define AMDNR_WIN_FENCE_MAGIC 0x4433443132464E43ULL /* "D3D12FNC" */
+
+typedef struct { void *v[44]; } d3d12_vtbl_t;
+typedef struct { const d3d12_vtbl_t *lpVtbl; } d3d12_obj_t;
+
+typedef int32_t  (__stdcall *pfn_D3D12CreateDevice)(void *, uint32_t, const void *, void **);
+typedef int32_t  (__stdcall *pfn_OpenSharedHandle)(void *dev, HANDLE h, const void *riid, void **ppObj);
+typedef uint32_t (__stdcall *pfn_ComRelease)(void *);
+typedef uint64_t (__stdcall *pfn_FenceGetCompletedValue)(void *);
+typedef int32_t  (__stdcall *pfn_FenceSetEventOnCompletion)(void *, uint64_t, HANDLE);
+typedef int32_t  (__stdcall *pfn_FenceSignal)(void *, uint64_t);
+
+typedef struct {
+    uint64_t     magic;
+    d3d12_obj_t *fence;
+    HANDLE       event;
+} amdnr_d3d12_sem_t;
+
+typedef struct {
+    uint32_t type;
+    union {
+        int fd;
+        struct { void *handle; const void *name; } win32;
+        const void *nv;
+    } handle;
+    uint32_t flags;
+    uint32_t reserved[16];
+} win_ext_sem_desc_t;
+
+typedef struct {
+    struct {
+        struct { uint64_t value; } fence;
+        union { void *f; uint64_t r; } nv;
+        struct { uint64_t key; } keyed_mutex;
+        uint32_t reserved[12];
+    } params;
+    uint32_t flags;
+    uint32_t reserved[16];
+} win_ext_sem_signal_params_t;
+
+typedef struct {
+    struct {
+        struct { uint64_t value; } fence;
+        union { void *f; uint64_t r; } nv;
+        struct { uint64_t key; uint32_t timeout_ms; } keyed_mutex;
+        uint32_t reserved[10];
+    } params;
+    uint32_t flags;
+    uint32_t reserved[16];
+} win_ext_sem_wait_params_t;
+
+/* IID_ID3D12Device = {189819f1-1db6-4b57-be54-1821339b85f7} */
+static const uint8_t kIID_D3D12Device[16] = {
+    0xf1,0x19,0x98,0x18,0xb6,0x1d,0x57,0x4b,0xbe,0x54,0x18,0x21,0x33,0x9b,0x85,0xf7
+};
+/* IID_ID3D12Fence = {0a753dcf-c4d8-4b91-adf6-be5a60d95a76} */
+static const uint8_t kIID_D3D12Fence[16] = {
+    0xcf,0x3d,0x75,0x0a,0xd8,0xc4,0x91,0x4b,0xad,0xf6,0xbe,0x5a,0x60,0xd9,0x5a,0x76
+};
+
+static d3d12_obj_t *g_d3d12_dev = NULL;
+static volatile long g_d3d12_lock = 0;
+
+static d3d12_obj_t *get_d3d12_device_for_fences(void) {
+    d3d12_obj_t *dev = __atomic_load_n(&g_d3d12_dev, __ATOMIC_ACQUIRE);
+    if (dev) return dev;
+
+    while (__atomic_exchange_n(&g_d3d12_lock, 1, __ATOMIC_ACQUIRE) != 0)
+        __asm__ volatile("pause");
+
+    dev = g_d3d12_dev;
+    if (!dev) {
+        HMODULE d3d12 = GetModuleHandleA("d3d12.dll");
+        if (!d3d12) d3d12 = LoadLibraryA("d3d12.dll");
+        if (d3d12) {
+            pfn_D3D12CreateDevice fn =
+                (pfn_D3D12CreateDevice)GetProcAddress(d3d12, "D3D12CreateDevice");
+            if (fn) {
+                fn(NULL, 0xb000u, kIID_D3D12Device, (void **)&dev);
+                if (dev) __atomic_store_n(&g_d3d12_dev, dev, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    __atomic_store_n(&g_d3d12_lock, 0, __ATOMIC_RELEASE);
+    return dev;
+}
+
+static int is_win_d3d12_sem(const void *p) {
+    if (!p) return 0;
+    return ((const amdnr_d3d12_sem_t *)p)->magic == AMDNR_WIN_FENCE_MAGIC;
+}
+
+HIP_EXPORT int32_t hipImportExternalSemaphore(void **ext_sem_out, const win_ext_sem_desc_t *desc) {
+    if (!ext_sem_out || !desc) return AMDNR_HIP_ERROR_INVALID_VALUE;
+
+    /* D3D12Fence(4), D3D11Fence(5), OpaqueWin32(2), TimelineSemaphoreWin32(10) */
+    if (desc->type == 4 || desc->type == 5 || desc->type == 2 || desc->type == 10) {
+        if (!desc->handle.win32.handle) return AMDNR_HIP_ERROR_INVALID_VALUE;
+        d3d12_obj_t *dev = get_d3d12_device_for_fences();
+        if (!dev) return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+
+        d3d12_obj_t *fence = NULL;
+        int32_t hr = ((pfn_OpenSharedHandle)dev->lpVtbl->v[32])(
+            dev, desc->handle.win32.handle, kIID_D3D12Fence, (void **)&fence);
+        if (hr != 0 || !fence) return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+
+        HANDLE ev = CreateEventA(NULL, 0, 0, NULL);
+        if (!ev) {
+            ((pfn_ComRelease)fence->lpVtbl->v[2])(fence);
+            return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+        }
+        amdnr_d3d12_sem_t *sem = (amdnr_d3d12_sem_t *)HeapAlloc(GetProcessHeap(), 0, sizeof *sem);
+        if (!sem) {
+            CloseHandle(ev);
+            ((pfn_ComRelease)fence->lpVtbl->v[2])(fence);
+            return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+        }
+        sem->magic = AMDNR_WIN_FENCE_MAGIC;
+        sem->fence = fence;
+        sem->event = ev;
+        *ext_sem_out = sem;
+        return 0;
+    }
+
+    amdnr_hip_call_t c;
+    zero_mem(&c, sizeof c);
+    c.a[0] = (uint64_t)(uintptr_t)ext_sem_out;
+    c.a[1] = (uint64_t)(uintptr_t)desc;
+    return (int32_t)bridge_call(HIP_FN_hipImportExternalSemaphore, &c);
+}
+
+HIP_EXPORT int32_t hipWaitExternalSemaphoresAsync(void *const *sems,
+                                                  const win_ext_sem_wait_params_t *params,
+                                                  uint32_t num, void *stream) {
+    if (num == 0) return 0;
+    if (!sems) return AMDNR_HIP_ERROR_INVALID_VALUE;
+
+    if (is_win_d3d12_sem(sems[0])) {
+        for (uint32_t i = 0; i < num; ++i) {
+            if (!is_win_d3d12_sem(sems[i])) return AMDNR_HIP_ERROR_INVALID_VALUE;
+            amdnr_d3d12_sem_t *s = (amdnr_d3d12_sem_t *)sems[i];
+            uint64_t target = params ? params[i].params.fence.value : 0;
+            uint64_t cur = ((pfn_FenceGetCompletedValue)s->fence->lpVtbl->v[8])(s->fence);
+            if (cur < target) {
+                int32_t hr = ((pfn_FenceSetEventOnCompletion)s->fence->lpVtbl->v[9])(
+                    s->fence, target, s->event);
+                if (hr != 0) return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+                DWORD wr = WaitForSingleObject(s->event, 5000u);
+                if (wr != 0) return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+            }
+        }
+        return 0;
+    }
+
+    amdnr_hip_call_t c;
+    zero_mem(&c, sizeof c);
+    c.a[0] = (uint64_t)(uintptr_t)sems;
+    c.a[1] = (uint64_t)(uintptr_t)params;
+    c.a[2] = (uint64_t)num;
+    c.a[3] = (uint64_t)(uintptr_t)stream;
+    return (int32_t)bridge_call(HIP_FN_hipWaitExternalSemaphoresAsync, &c);
+}
+
+HIP_EXPORT int32_t hipSignalExternalSemaphoresAsync(void *const *sems,
+                                                    const win_ext_sem_signal_params_t *params,
+                                                    uint32_t num, void *stream) {
+    if (num == 0) return 0;
+    if (!sems) return AMDNR_HIP_ERROR_INVALID_VALUE;
+
+    if (is_win_d3d12_sem(sems[0])) {
+        /* Ensure all preceding HIP work on `stream` has completed before signaling D3D12 fence */
+        amdnr_hip_call_t sc;
+        zero_mem(&sc, sizeof sc);
+        sc.a[0] = (uint64_t)(uintptr_t)stream;
+        int32_t src = (int32_t)bridge_call(HIP_FN_hipStreamSynchronize, &sc);
+        if (src != 0) return src;
+
+        for (uint32_t i = 0; i < num; ++i) {
+            if (!is_win_d3d12_sem(sems[i])) return AMDNR_HIP_ERROR_INVALID_VALUE;
+            amdnr_d3d12_sem_t *s = (amdnr_d3d12_sem_t *)sems[i];
+            uint64_t target = params ? params[i].params.fence.value : 0;
+            int32_t hr = ((pfn_FenceSignal)s->fence->lpVtbl->v[10])(s->fence, target);
+            if (hr != 0) return AMDNR_HIP_ERROR_NOT_SUPPORTED;
+        }
+        return 0;
+    }
+
+    amdnr_hip_call_t c;
+    zero_mem(&c, sizeof c);
+    c.a[0] = (uint64_t)(uintptr_t)sems;
+    c.a[1] = (uint64_t)(uintptr_t)params;
+    c.a[2] = (uint64_t)num;
+    c.a[3] = (uint64_t)(uintptr_t)stream;
+    return (int32_t)bridge_call(HIP_FN_hipSignalExternalSemaphoresAsync, &c);
+}
+
+HIP_EXPORT int32_t hipDestroyExternalSemaphore(void *ext_sem) {
+    if (is_win_d3d12_sem(ext_sem)) {
+        amdnr_d3d12_sem_t *s = (amdnr_d3d12_sem_t *)ext_sem;
+        s->magic = 0;
+        if (s->event) CloseHandle(s->event);
+        if (s->fence) ((pfn_ComRelease)s->fence->lpVtbl->v[2])(s->fence);
+        HeapFree(GetProcessHeap(), 0, s);
+        return 0;
+    }
+    amdnr_hip_call_t c;
+    zero_mem(&c, sizeof c);
+    c.a[0] = (uint64_t)(uintptr_t)ext_sem;
+    return (int32_t)bridge_call(HIP_FN_hipDestroyExternalSemaphore, &c);
+}
 
 BOOL __stdcall _DllMainCRTStartup(HMODULE hinst, DWORD reason, void *reserved) {
     (void)hinst;

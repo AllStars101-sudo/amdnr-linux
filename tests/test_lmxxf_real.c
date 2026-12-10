@@ -116,9 +116,15 @@ struct ID3D12Device { const ID3D12DeviceVtbl *lpVtbl; };
 typedef HRESULT (__stdcall *pfn_CreateDXGIFactory1)(const void *, void **);
 typedef HRESULT (__stdcall *pfn_D3D12CreateDevice)(void *, uint32_t, const void *, void **);
 typedef HRESULT (__stdcall *pfn_CreateCommandQueue)(ID3D12Device *, const D3D12_COMMAND_QUEUE_DESC *, const void *, void **);
+typedef HRESULT (__stdcall *pfn_CreateCommandAllocator)(ID3D12Device *, int32_t type, const void *riid, void **ppAlloc);
+typedef HRESULT (__stdcall *pfn_CreateCommandList)(ID3D12Device *, uint32_t nodeMask, int32_t type, void *pAlloc, void *pInitState, const void *riid, void **ppList);
 typedef HRESULT (__stdcall *pfn_CreateCommittedResource)(
     ID3D12Device *, const D3D12_HEAP_PROPERTIES *, uint32_t,
     const D3D12_RESOURCE_DESC *, uint32_t, const void *, const void *, void **);
+typedef HRESULT (__stdcall *pfn_CmdListClose)(void *);
+typedef HRESULT (__stdcall *pfn_CmdListReset)(void *, void *pAlloc, void *pInitState);
+typedef HRESULT (__stdcall *pfn_CmdAllocReset)(void *);
+typedef void    (__stdcall *pfn_ExecuteCommandLists)(void *queue, uint32_t num, void *const *lists);
 
 static const uint8_t kIID_IDXGIFactory1[16] = {
     0x78,0xae,0x0a,0x77,0x6f,0xf2,0xba,0x4d,0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87
@@ -132,6 +138,14 @@ static const uint8_t kIID_ID3D12CommandQueue[16] = {
 };
 static const uint8_t kIID_ID3D12Resource[16] = {
     0xbe,0x42,0x64,0x69,0x2e,0xa7,0x59,0x40,0xbc,0x79,0x5b,0x5c,0x98,0x04,0x0f,0xad
+};
+/* IID_ID3D12CommandAllocator = {6102dee4-af59-4b09-b999-b44d73f09b24} */
+static const uint8_t kIID_ID3D12CommandAllocator[16] = {
+    0xe4,0xde,0x02,0x61,0x59,0xaf,0x09,0x4b,0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24
+};
+/* IID_ID3D12GraphicsCommandList = {5b160d0f-ac1b-4185-8ba8-b3ae42a5a455} */
+static const uint8_t kIID_ID3D12GraphicsCommandList[16] = {
+    0x0f,0x0d,0x16,0x5b,0x1b,0xac,0x85,0x41,0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55
 };
 
 /* LmxxfNrApi structs from LmxxfNrApi.h */
@@ -301,31 +315,77 @@ void __stdcall mainCRTStartup(void) {
     puts_raw("CreateCommittedResource(color) hr="); put_u64_hex((uint32_t)hr); puts_raw("\n");
 
     if (hr == 0 && color) {
-        LmxxfNrFrameInfo64 fi;
-        zero_mem(&fi, sizeof fi);
-        fi.struct_size = 64; /* Legacy ABI v1 frame info size */
-        fi.session_id = 1;
-        fi.frame_id = 1;
-        fi.list_generation = 1;
-        fi.color_width = 1280;
-        fi.color_height = 720;
-        fi.color = color;
+        void *alloc = NULL;
+        void *cmdlist = NULL;
+        hr = ((pfn_CreateCommandAllocator)dev->lpVtbl->v[9])(dev, 0, kIID_ID3D12CommandAllocator, &alloc);
+        if (hr == 0 && alloc) {
+            hr = ((pfn_CreateCommandList)dev->lpVtbl->v[12])(dev, 0, 0, alloc, NULL, kIID_ID3D12GraphicsCommandList, &cmdlist);
+        }
+        puts_raw("CreateCommandList hr="); put_u64_hex((uint32_t)hr); puts_raw("\n");
 
-        LmxxfNrJob job;
-        zero_mem(&job, sizeof job);
-        job.struct_size = sizeof job;
+        /* Run 5 full neural inference frames (1280x720) end-to-end on RX 9070 XT! */
+        for (uint64_t f = 1; f <= 5 && hr == 0 && cmdlist; ++f) {
+            if (f > 1) {
+                ((pfn_CmdAllocReset)((*(void ***)alloc)[8]))(alloc);
+                ((pfn_CmdListReset)((*(void ***)cmdlist)[10]))(cmdlist, alloc, NULL);
+            }
+            LmxxfNrFrameInfo64 fi;
+            zero_mem(&fi, sizeof fi);
+            fi.struct_size = 64;
+            fi.session_id = 1;
+            fi.frame_id = f;
+            fi.list_generation = f;
+            fi.command_list = cmdlist;
+            fi.color_width = 1280;
+            fi.color_height = 720;
+            fi.color = color;
 
-        rc = api.PrepareFrame(ctx, &fi, &job);
-        zero_mem(err, sizeof err);
-        if (api.GetLastError) api.GetLastError(err, sizeof err);
-        puts_raw("PrepareFrame(1280x720) = "); put_i64(rc);
-        puts_raw(" job="); put_u64_hex((uint64_t)(uintptr_t)job.handle);
-        puts_raw(" out="); put_u64_hex((uint64_t)(uintptr_t)job.private_output);
-        puts_raw(" err='"); puts_raw(err); puts_raw("'\n");
+            LmxxfNrJob job;
+            zero_mem(&job, sizeof job);
+            job.struct_size = sizeof job;
 
-        zero_mem(status, sizeof status);
-        if (api.GetStatus) api.GetStatus(ctx, status, sizeof status);
-        puts_raw("Status after PrepareFrame: "); puts_raw(status); puts_raw("\n");
+            rc = api.PrepareFrame(ctx, &fi, &job);
+            if (rc != 0) {
+                zero_mem(err, sizeof err);
+                if (api.GetLastError) api.GetLastError(err, sizeof err);
+                puts_raw("FAIL PrepareFrame frame="); put_i64((int64_t)f);
+                puts_raw(" rc="); put_i64(rc); puts_raw(" err='"); puts_raw(err); puts_raw("'\n");
+                break;
+            }
+            rc = api.RecordInputs(ctx, job.handle, cmdlist);
+            if (rc != 0) { puts_raw("FAIL RecordInputs rc="); put_i64(rc); puts_raw("\n"); break; }
+
+            /* Close & Execute producer list */
+            ((pfn_CmdListClose)((*(void ***)cmdlist)[9]))(cmdlist);
+            void *lists[1] = { cmdlist };
+            ((pfn_ExecuteCommandLists)((*(void ***)queue)[10]))(queue, 1, lists);
+
+            /* Enqueue real 71-block HIP neural inference on RX 9070 XT! */
+            rc = api.EnqueueHip(ctx, job.handle, queue);
+            if (rc != 0) {
+                zero_mem(err, sizeof err);
+                if (api.GetLastError) api.GetLastError(err, sizeof err);
+                puts_raw("FAIL EnqueueHip rc="); put_i64(rc); puts_raw(" err='"); puts_raw(err); puts_raw("'\n");
+                break;
+            }
+
+            /* Record & execute consumer output */
+            puts_raw("  after EnqueueHip, running RecordOutputs...\n");
+            ((pfn_CmdListReset)((*(void ***)cmdlist)[10]))(cmdlist, alloc, NULL);
+            rc = api.RecordOutputs(ctx, job.handle, cmdlist);
+            puts_raw("  RecordOutputs rc="); put_i64(rc); puts_raw("\n");
+            ((pfn_CmdListClose)((*(void ***)cmdlist)[9]))(cmdlist);
+            ((pfn_ExecuteCommandLists)((*(void ***)queue)[10]))(queue, 1, lists);
+            puts_raw("  calling Retire...\n");
+            api.Retire(ctx, job.handle);
+            puts_raw("  calling Drain...\n");
+            api.Drain(ctx);
+            puts_raw("  Drain returned!\n");
+
+            zero_mem(status, sizeof status);
+            if (api.GetStatus) api.GetStatus(ctx, status, sizeof status);
+            puts_raw("Frame "); put_i64((int64_t)f); puts_raw(" OK -> "); puts_raw(status); puts_raw("\n");
+        }
     }
 
     api.Destroy(ctx);

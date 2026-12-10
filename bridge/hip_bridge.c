@@ -775,6 +775,9 @@ static int32_t thunk_hipWaitExternalSemaphoresAsync(void *p) {
     req.count_handles = num;
     req.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
 
+    bridge_log("hipWaitExternalSemaphoresAsync(num=%u, handle[0]=%u, point[0]=%llu, stream=%p)",
+               num, handles[0], (unsigned long long)points[0], (void *)(uintptr_t)c->a[3]);
+
     int io;
     do {
         io = ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
@@ -831,6 +834,9 @@ static int32_t thunk_hipSignalExternalSemaphoresAsync(void *p) {
         job->handles[i] = s->handle;
         job->points[i] = params ? params[i].params.fence.value : 0;
     }
+
+    bridge_log("hipSignalExternalSemaphoresAsync(num=%u, handle[0]=%u, point[0]=%llu, stream=%p)",
+               num, job->handles[0], (unsigned long long)job->points[0], stream);
 
     if (g_hipLaunchHostFunc) {
         int32_t rc = g_hipLaunchHostFunc(stream, signal_host_callback, job);
