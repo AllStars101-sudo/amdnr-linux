@@ -10,14 +10,15 @@ on:
 jobs:
   build-vkd3d-proton:
     runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
     steps:
-      - name: Checkout amdnr-linux
-        uses: actions/checkout@v4
-
       - name: Install cross-compile toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y mingw-w64 meson ninja-build glslang-tools wine64-tools git
+          pacman -Syu --noconfirm --needed mingw-w64-gcc meson ninja glslang git patch wine
+
+      - name: Checkout amdnr-linux
+        uses: actions/checkout@v4
 
       - name: Clone vkd3d-proton
         run: |
@@ -26,7 +27,7 @@ jobs:
       - name: Apply shared-buffer export patch
         run: |
           cd /tmp/vkd3d-proton
-          patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/patches/vkd3d-proton-shared-buffer.patch"
+          patch -p1 < "$GITHUB_WORKSPACE/patches/vkd3d-proton-shared-buffer.patch"
           git diff libs/vkd3d/resource.c
 
       - name: Build x86_64 d3d12.dll and d3d12core.dll
