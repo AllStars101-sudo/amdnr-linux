@@ -83,11 +83,15 @@ cp -f "$REPO_DIR/build/amdhip64_7.dll" "$SYS32/amdhip64_7.dll"
 cp -f "$REPO_DIR/build/amdhip64_6.dll" "$SYS32/amdhip64_6.dll"
 echo "Installed amdhip64_7.dll + amdhip64_6.dll -> $SYS32"
 
-# 2. Install patched vkd3d-proton d3d12core.dll (enables D3D12_HEAP_FLAG_SHARED buffer export)
+# 2. Install patched vkd3d-proton d3d12.dll + d3d12core.dll (enables D3D12_HEAP_FLAG_SHARED buffer export)
 if [[ -n "$VKD3D_DIR" && -f "$VKD3D_DIR/d3d12core.dll" ]]; then
+    if [[ -f "$VKD3D_DIR/d3d12.dll" && "$PROXY" != "d3d12" ]]; then
+        backup_if_exists "d3d12.dll"
+        cp -f "$VKD3D_DIR/d3d12.dll" "$GAME_DIR/d3d12.dll"
+    fi
     backup_if_exists "d3d12core.dll"
     cp -f "$VKD3D_DIR/d3d12core.dll" "$GAME_DIR/d3d12core.dll"
-    echo "Installed patched vkd3d-proton d3d12core.dll -> $GAME_DIR"
+    echo "Installed patched vkd3d-proton (d3d12.dll + d3d12core.dll) -> $GAME_DIR"
 fi
 
 # 3. Install AMDNR release files (if --amdnr-dir provided)

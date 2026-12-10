@@ -49,9 +49,9 @@ export STEAM_COMPAT_MOUNTS="${STEAM_COMPAT_MOUNTS:+$STEAM_COMPAT_MOUNTS:}$MOUNTS
 export LD_LIBRARY_PATH="$BRIDGE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_PRELOAD="libamdnr_hip_bridge.so${LD_PRELOAD:+:$LD_PRELOAD}"
 
-# Proxy DLL override (default dxgi=n,b; plus d3d12core=n if patched vkd3d-proton is beside game)
+# Proxy DLL override (default dxgi=n,b; plus d3d12/d3d12core=n when patched vkd3d-proton is installed)
 PROXY="${AMDNR_PROXY_DLL:-dxgi}"
-OVERRIDES="${PROXY}=n,b;d3d12core=n,b;amdhip64_7=n;amdhip64_6=n"
+OVERRIDES="${PROXY}=n,b;d3d12=n,b;d3d12core=n,b;amdhip64_7=n;amdhip64_6=n"
 export WINEDLLOVERRIDES="${OVERRIDES}${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 
 exec "$@"
