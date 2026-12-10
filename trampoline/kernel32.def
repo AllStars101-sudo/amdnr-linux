@@ -1,0 +1,14 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    CloseHandle
+    CreateFileA
+    FindClose
+    FindFirstFileA
+    FindNextFileA
+    GetEnvironmentVariableA
+    GetModuleHandleA
+    GetProcAddress
+    IsBadReadPtr
+    LoadLibraryA
+    ReadFile
+    VirtualQuery

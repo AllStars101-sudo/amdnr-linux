@@ -1,0 +1,10 @@
+build/
+vkd3d-out/
+*.obj
+*.lib
+*.dll
+*.so
+*.exe
+*.pak
+*.zip
+*.log
