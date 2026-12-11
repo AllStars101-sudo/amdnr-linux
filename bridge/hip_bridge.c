@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -886,27 +887,24 @@ __attribute__((constructor)) static void amdnr_bridge_init(void) {
      */
     load_rocm_hip();
 
-    snprintf(g_handle_path, sizeof g_handle_path,
-             "/tmp/amdnr-bridge-%d.handle", (int)getpid());
-    unlink(g_handle_path);
-    int hfd = open(g_handle_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (hfd < 0) {
-        g_handle_path[0] = '\0';
-        return;
+    /*
+     * Publish g_tag into a per-process private page at AMDNR_BRIDGE_FIXED_ADDR.
+     * Because this is a private mapping in each exec'd process, child Wine
+     * processes never inherit a stale parent pointer, no /tmp files are created,
+     * and no IsBadReadPtr probing (which triggers OptiScaler's VEH) is needed.
+     */
+    void *slot = mmap((void *)(uintptr_t)AMDNR_BRIDGE_FIXED_ADDR, 4096,
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (slot == (void *)(uintptr_t)AMDNR_BRIDGE_FIXED_ADDR) {
+        memcpy(slot, &g_tag, sizeof g_tag);
+        mprotect(slot, 4096, PROT_READ);
+        bridge_log("published bridge tag at fixed page %p", slot);
+    } else {
+        bridge_log("mmap(AMDNR_BRIDGE_FIXED_ADDR) failed: errno=%d", errno);
     }
-    char hbuf[32];
-    int n = snprintf(hbuf, sizeof hbuf, "0x%llx\n", (unsigned long long)(uintptr_t)&g_tag);
-    if (n > 0) {
-        ssize_t ignored = write(hfd, hbuf, (size_t)n);
-        (void)ignored;
-    }
-    close(hfd);
-    bridge_log("published handle %s -> %p", g_handle_path, (const void *)&g_tag);
 }
 
 __attribute__((destructor)) static void amdnr_bridge_fini(void) {
-    if (g_handle_path[0]) {
-        unlink(g_handle_path);
-        g_handle_path[0] = '\0';
-    }
+    (void)g_handle_path;
 }

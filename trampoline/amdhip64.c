@@ -65,16 +65,12 @@ typedef struct {
     DWORD Type;
 } MEMORY_BASIC_INFORMATION;
 
-__declspec(dllimport) HANDLE __stdcall FindFirstFileA(const char *lpFileName, WIN32_FIND_DATAA *lpFindFileData);
-__declspec(dllimport) BOOL   __stdcall FindNextFileA(HANDLE hFindFile, WIN32_FIND_DATAA *lpFindFileData);
-__declspec(dllimport) BOOL   __stdcall FindClose(HANDLE hFindFile);
-__declspec(dllimport) HANDLE __stdcall CreateFileA(const char *lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
-                                                   void *lpSecurityAttributes, DWORD dwCreationDisposition,
-                                                   DWORD dwFlagsAndAttributes, HANDLE hTemplateFile);
-__declspec(dllimport) BOOL   __stdcall ReadFile(HANDLE hFile, void *lpBuffer, DWORD nNumberOfBytesToRead,
-                                                DWORD *lpNumberOfBytesRead, void *lpOverlapped);
 __declspec(dllimport) BOOL   __stdcall CloseHandle(HANDLE hObject);
 __declspec(dllimport) HANDLE __stdcall CreateEventA(void *lpEventAttributes, BOOL bManualReset, BOOL bInitialState, const char *lpName);
+__declspec(dllimport) BOOL   __stdcall SetEvent(HANDLE hEvent);
+__declspec(dllimport) HANDLE __stdcall CreateThread(void *lpThreadAttributes, SIZE_T dwStackSize,
+                                                    DWORD (__stdcall *lpStartAddress)(void *),
+                                                    void *lpParameter, DWORD dwCreationFlags, DWORD *lpThreadId);
 __declspec(dllimport) DWORD  __stdcall WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
 __declspec(dllimport) HANDLE __stdcall GetProcessHeap(void);
 __declspec(dllimport) void * __stdcall HeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes);
@@ -82,8 +78,6 @@ __declspec(dllimport) BOOL   __stdcall HeapFree(HANDLE hHeap, DWORD dwFlags, voi
 __declspec(dllimport) HMODULE __stdcall GetModuleHandleA(const char *lpModuleName);
 __declspec(dllimport) HMODULE __stdcall LoadLibraryA(const char *lpLibFileName);
 __declspec(dllimport) void * __stdcall GetProcAddress(HMODULE hModule, const char *lpProcName);
-__declspec(dllimport) BOOL   __stdcall IsBadReadPtr(const void *lp, SIZE_T ucb);
-__declspec(dllimport) SIZE_T __stdcall VirtualQuery(const void *lpAddress, MEMORY_BASIC_INFORMATION *lpBuffer, SIZE_T dwLength);
 __declspec(dllimport) DWORD  __stdcall GetEnvironmentVariableA(const char *lpName, char *lpBuffer, DWORD nSize);
 
 /* ---- Wine Unix Call Dispatcher ------------------------------------------ */
@@ -121,43 +115,6 @@ static uint64_t parse_hex_u64(const char *s) {
     return val;
 }
 
-static int is_readable_range(uint64_t addr, size_t len) {
-    if (addr < 0x10000ULL) return 0;
-    /*
-     * Native ld.so mappings are not tracked by Wine's VirtualQuery, so use
-     * Wine's SEH-backed IsBadReadPtr to safely probe candidate tag addresses.
-     */
-    return !IsBadReadPtr((const void *)(uintptr_t)addr, (SIZE_T)len);
-}
-
-static int try_handle_file(const char *path) {
-    HANDLE h = CreateFileA(path, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-
-    char buf[64];
-    DWORD got = 0;
-    BOOL ok = ReadFile(h, buf, sizeof buf - 1, &got, NULL);
-    CloseHandle(h);
-    if (!ok || got == 0) return 0;
-    buf[got] = '\0';
-
-    uint64_t addr = parse_hex_u64(buf);
-    if (!is_readable_range(addr, sizeof(amdnr_bridge_tag_t))) return 0;
-
-    const amdnr_bridge_tag_t *tag = (const amdnr_bridge_tag_t *)(uintptr_t)addr;
-    if (tag->magic != AMDNR_BRIDGE_MAGIC) return 0;
-    if (tag->version != AMDNR_BRIDGE_VERSION) return 0;
-    if (tag->count != HIP_FN_COUNT || !tag->funcs) return 0;
-    if (!is_readable_range((uint64_t)(uintptr_t)tag->funcs,
-                           (size_t)tag->count * sizeof(amdnr_unix_entry_t)))
-        return 0;
-
-    g_table = (uint64_t)(uintptr_t)tag->funcs;
-    return 1;
-}
-
 static volatile long g_init_lock = 0;
 
 static int ensure_bridge(void) {
@@ -191,26 +148,21 @@ static int ensure_bridge(void) {
     }
     g_dispatcher = disp;
 
-    WIN32_FIND_DATAA fd;
-    HANDLE fh = FindFirstFileA("Z:\\tmp\\amdnr-bridge-*.handle", &fd);
-    if (fh != INVALID_HANDLE_VALUE) {
-        do {
-            char full[320];
-            const char *prefix = "Z:\\tmp\\";
-            size_t pos = 0;
-            while (prefix[pos]) { full[pos] = prefix[pos]; ++pos; }
-            size_t i = 0;
-            while (fd.cFileName[i] && pos + 1 < sizeof full)
-                full[pos++] = fd.cFileName[i++];
-            full[pos] = '\0';
-            if (try_handle_file(full)) {
-                FindClose(fh);
-                __atomic_store_n(&g_init_state, 1, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_init_lock, 0, __ATOMIC_RELEASE);
-                return 1;
-            }
-        } while (FindNextFileA(fh, &fd));
-        FindClose(fh);
+    /*
+     * Zero-exception per-process discovery: libamdnr_hip_bridge.so's constructor
+     * maps a private read-only page at AMDNR_BRIDGE_FIXED_ADDR in every exec'd
+     * Linux process before Wine's main() runs.
+     */
+    const amdnr_bridge_tag_t *tag =
+        (const amdnr_bridge_tag_t *)(uintptr_t)AMDNR_BRIDGE_FIXED_ADDR;
+    if (tag->magic == AMDNR_BRIDGE_MAGIC &&
+        tag->version == AMDNR_BRIDGE_VERSION &&
+        tag->count == HIP_FN_COUNT &&
+        tag->funcs != NULL) {
+        g_table = (uint64_t)(uintptr_t)tag->funcs;
+        __atomic_store_n(&g_init_state, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_init_lock, 0, __ATOMIC_RELEASE);
+        return 1;
     }
 
     /* Leave g_init_state == 0 so a transient startup miss can retry */
@@ -590,6 +542,7 @@ typedef struct { const d3d12_vtbl_t *lpVtbl; } d3d12_obj_t;
 
 typedef int32_t  (__stdcall *pfn_D3D12CreateDevice)(void *, uint32_t, const void *, void **);
 typedef int32_t  (__stdcall *pfn_OpenSharedHandle)(void *dev, HANDLE h, const void *riid, void **ppObj);
+typedef uint32_t (__stdcall *pfn_ComAddRef)(void *);
 typedef uint32_t (__stdcall *pfn_ComRelease)(void *);
 typedef uint64_t (__stdcall *pfn_FenceGetCompletedValue)(void *);
 typedef int32_t  (__stdcall *pfn_FenceSetEventOnCompletion)(void *, uint64_t, HANDLE);
@@ -746,6 +699,73 @@ HIP_EXPORT int32_t hipWaitExternalSemaphoresAsync(void *const *sems,
     return (int32_t)bridge_call(HIP_FN_hipWaitExternalSemaphoresAsync, &c);
 }
 
+/* ---- Asynchronous D3D12 Fence Signaler Thread --------------------------- */
+
+#define AMDNR_SIG_RING_SIZE 64u
+
+typedef struct {
+    void        *hip_event;
+    d3d12_obj_t *fence;
+    uint64_t     target;
+} amdnr_async_sig_t;
+
+static amdnr_async_sig_t g_sig_ring[AMDNR_SIG_RING_SIZE];
+static volatile uint32_t g_sig_head = 0;
+static volatile uint32_t g_sig_tail = 0;
+static volatile long     g_sig_q_lock = 0;
+static HANDLE            g_sig_wake = NULL;
+static volatile int      g_sig_thread_started = 0;
+
+static DWORD __stdcall async_signal_worker(void *param) {
+    (void)param;
+    for (;;) {
+        uint32_t tail = __atomic_load_n(&g_sig_tail, __ATOMIC_ACQUIRE);
+        uint32_t head = __atomic_load_n(&g_sig_head, __ATOMIC_ACQUIRE);
+        if (tail == head) {
+            WaitForSingleObject(g_sig_wake, 100u);
+            continue;
+        }
+
+        amdnr_async_sig_t item = g_sig_ring[tail & (AMDNR_SIG_RING_SIZE - 1u)];
+        __atomic_store_n(&g_sig_tail, tail + 1u, __ATOMIC_RELEASE);
+
+        if (item.hip_event) {
+            amdnr_hip_call_t ec;
+            zero_mem(&ec, sizeof ec);
+            ec.a[0] = (uint64_t)(uintptr_t)item.hip_event;
+            bridge_call(HIP_FN_hipEventSynchronize, &ec);
+
+            zero_mem(&ec, sizeof ec);
+            ec.a[0] = (uint64_t)(uintptr_t)item.hip_event;
+            bridge_call(HIP_FN_hipEventDestroy, &ec);
+        }
+
+        if (item.fence) {
+            ((pfn_FenceSignal)item.fence->lpVtbl->v[10])(item.fence, item.target);
+            ((pfn_ComRelease)item.fence->lpVtbl->v[2])(item.fence);
+        }
+    }
+    return 0;
+}
+
+static int ensure_signal_worker(void) {
+    if (__atomic_load_n(&g_sig_thread_started, __ATOMIC_ACQUIRE)) return 1;
+    while (__atomic_exchange_n(&g_sig_q_lock, 1, __ATOMIC_ACQUIRE) != 0)
+        __asm__ volatile("pause");
+    if (!g_sig_thread_started) {
+        g_sig_wake = CreateEventA(NULL, 0, 0, NULL);
+        if (g_sig_wake) {
+            HANDLE th = CreateThread(NULL, 0, async_signal_worker, NULL, 0, NULL);
+            if (th) {
+                CloseHandle(th);
+                __atomic_store_n(&g_sig_thread_started, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    __atomic_store_n(&g_sig_q_lock, 0, __ATOMIC_RELEASE);
+    return __atomic_load_n(&g_sig_thread_started, __ATOMIC_ACQUIRE);
+}
+
 HIP_EXPORT int32_t hipSignalExternalSemaphoresAsync(void *const *sems,
                                                     const win_ext_sem_signal_params_t *params,
                                                     uint32_t num, void *stream) {
@@ -753,7 +773,64 @@ HIP_EXPORT int32_t hipSignalExternalSemaphoresAsync(void *const *sems,
     if (!sems) return AMDNR_HIP_ERROR_INVALID_VALUE;
 
     if (is_win_d3d12_sem(sems[0])) {
-        /* Ensure all preceding HIP work on `stream` has completed before signaling D3D12 fence */
+        for (uint32_t i = 0; i < num; ++i) {
+            if (!is_win_d3d12_sem(sems[i])) return AMDNR_HIP_ERROR_INVALID_VALUE;
+        }
+
+        /* Fast async path: record a HIP event on `stream` and let worker signal D3D12Fence */
+        if (ensure_signal_worker()) {
+            int all_queued = 1;
+            for (uint32_t i = 0; i < num; ++i) {
+                amdnr_d3d12_sem_t *s = (amdnr_d3d12_sem_t *)sems[i];
+                uint64_t target = params ? params[i].params.fence.value : 0;
+
+                void *ev = NULL;
+                amdnr_hip_call_t ec;
+                zero_mem(&ec, sizeof ec);
+                ec.a[0] = (uint64_t)(uintptr_t)&ev;
+                ec.a[1] = 2u; /* hipEventDisableTiming */
+                int32_t crc = (int32_t)bridge_call(HIP_FN_hipEventCreateWithFlags, &ec);
+                if (crc != 0 || !ev) { all_queued = 0; break; }
+
+                zero_mem(&ec, sizeof ec);
+                ec.a[0] = (uint64_t)(uintptr_t)ev;
+                ec.a[1] = (uint64_t)(uintptr_t)stream;
+                int32_t rrc = (int32_t)bridge_call(HIP_FN_hipEventRecord, &ec);
+                if (rrc != 0) {
+                    zero_mem(&ec, sizeof ec);
+                    ec.a[0] = (uint64_t)(uintptr_t)ev;
+                    bridge_call(HIP_FN_hipEventDestroy, &ec);
+                    all_queued = 0;
+                    break;
+                }
+
+                while (__atomic_exchange_n(&g_sig_q_lock, 1, __ATOMIC_ACQUIRE) != 0)
+                    __asm__ volatile("pause");
+                uint32_t head = __atomic_load_n(&g_sig_head, __ATOMIC_RELAXED);
+                uint32_t tail = __atomic_load_n(&g_sig_tail, __ATOMIC_ACQUIRE);
+                if (head - tail < AMDNR_SIG_RING_SIZE) {
+                    ((pfn_ComAddRef)s->fence->lpVtbl->v[1])(s->fence);
+                    g_sig_ring[head & (AMDNR_SIG_RING_SIZE - 1u)].hip_event = ev;
+                    g_sig_ring[head & (AMDNR_SIG_RING_SIZE - 1u)].fence = s->fence;
+                    g_sig_ring[head & (AMDNR_SIG_RING_SIZE - 1u)].target = target;
+                    __atomic_store_n(&g_sig_head, head + 1u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_sig_q_lock, 0, __ATOMIC_RELEASE);
+                    SetEvent(g_sig_wake);
+                } else {
+                    __atomic_store_n(&g_sig_q_lock, 0, __ATOMIC_RELEASE);
+                    zero_mem(&ec, sizeof ec);
+                    ec.a[0] = (uint64_t)(uintptr_t)ev;
+                    bridge_call(HIP_FN_hipEventSynchronize, &ec);
+                    zero_mem(&ec, sizeof ec);
+                    ec.a[0] = (uint64_t)(uintptr_t)ev;
+                    bridge_call(HIP_FN_hipEventDestroy, &ec);
+                    ((pfn_FenceSignal)s->fence->lpVtbl->v[10])(s->fence, target);
+                }
+            }
+            if (all_queued) return 0;
+        }
+
+        /* Synchronous fallback */
         amdnr_hip_call_t sc;
         zero_mem(&sc, sizeof sc);
         sc.a[0] = (uint64_t)(uintptr_t)stream;
@@ -761,7 +838,6 @@ HIP_EXPORT int32_t hipSignalExternalSemaphoresAsync(void *const *sems,
         if (src != 0) return src;
 
         for (uint32_t i = 0; i < num; ++i) {
-            if (!is_win_d3d12_sem(sems[i])) return AMDNR_HIP_ERROR_INVALID_VALUE;
             amdnr_d3d12_sem_t *s = (amdnr_d3d12_sem_t *)sems[i];
             uint64_t target = params ? params[i].params.fence.value : 0;
             int32_t hr = ((pfn_FenceSignal)s->fence->lpVtbl->v[10])(s->fence, target);
