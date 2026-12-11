@@ -21,6 +21,15 @@ AMDNR's Windows suite (`OptiScaler.dll`, `LmxxfNrRuntime.dll` + `LmxxfNrRuntime.
    - Upstream `vkd3d-proton` implements `CreateSharedHandle` for `TEXTURE2D` and `ID3D12Fence`, but suballocates `D3D12_RESOURCE_DIMENSION_BUFFER` without `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` or `d3d12_resource_open_export_kmt`.
    - Our ~35-line patch adds dedicated exportable DMA-BUF allocation for `D3D12_HEAP_FLAG_SHARED` buffers so `LmxxfNrRuntime.dll` maps D3D12 buffers into ROCm HIP with zero CPU copies.
 
+## Verified Performance (RX 9070 XT, ROCm 7.16, GE-Proton11-17)
+
+Tested on **Cyberpunk 2077 v2.51** built-in benchmark (1920×1080, **Full Path Tracing ON**, XeSS Quality 1280×720 → 1920×1080 hooked by AMDNR v0.3.5.8.30 + `lmxxf 0.4.6.2` full 71-block network, no frame generation):
+
+| Configuration | Avg FPS | Min FPS | Max FPS | NR Frames (`evals/nr`) |
+|---|---:|---:|---:|---:|
+| Sync `hipSignalExternalSemaphoresAsync` | 21.86 | 19.69 | 24.40 | 1,698 / 1,698 |
+| **Async `D3D12Fence` signaler thread** | **43.30** | **38.18** | **48.95** | **3,244 / 3,244 (100%)** |
+
 ## Building
 
 Requires `gcc`, ROCm 7+ (`/opt/rocm/lib/libamdhip64.so.7` and `/opt/rocm/lib/llvm/bin/{clang,lld-link}`):
